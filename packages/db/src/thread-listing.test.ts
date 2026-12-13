@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { previewFromBlocks } from "./thread-listing.js";
+import { activeRunSelection, pickActiveRun, previewFromBlocks } from "./thread-listing.js";
 
 describe("previewFromBlocks", () => {
   it("preserves literal URL paths in autolinks", () => {
@@ -24,5 +24,50 @@ describe("previewFromBlocks", () => {
   it("returns empty when there is no text block", () => {
     expect(previewFromBlocks([{ kind: "steps", steps: [] }])).toBe("");
     expect(previewFromBlocks(undefined)).toBe("");
+  });
+});
+
+describe("pickActiveRun", () => {
+  it("returns undefined when no active runs exist", () => {
+    expect(pickActiveRun([])).toBeUndefined();
+  });
+
+  it("prioritizes waiting_takeover over waiting_input, running, leased, and queued", () => {
+    expect(
+      pickActiveRun([
+        { status: "queued" },
+        { status: "running" },
+        { status: "waiting_input" },
+        { status: "waiting_takeover" },
+      ]),
+    ).toEqual({ status: "waiting_takeover" });
+  });
+
+  it("prioritizes waiting_input over running, leased, and queued", () => {
+    expect(
+      pickActiveRun([{ status: "queued" }, { status: "running" }, { status: "waiting_input" }]),
+    ).toEqual({ status: "waiting_input" });
+  });
+
+  it("prioritizes running over leased and queued", () => {
+    expect(
+      pickActiveRun([{ status: "queued" }, { status: "leased" }, { status: "running" }]),
+    ).toEqual({ status: "running" });
+  });
+
+  it("prioritizes leased over queued", () => {
+    expect(pickActiveRun([{ status: "queued" }, { status: "leased" }])).toEqual({
+      status: "leased",
+    });
+  });
+
+  it("returns queued when only queued runs exist and keeps the first match on ties", () => {
+    const first = { status: "queued", id: "newer" };
+    const second = { status: "queued", id: "older" };
+    expect(pickActiveRun([first, second])).toBe(first);
+  });
+
+  it("does not truncate activeRunSelection with take: 1", () => {
+    expect("take" in activeRunSelection).toBe(false);
   });
 });

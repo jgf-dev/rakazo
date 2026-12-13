@@ -86,6 +86,31 @@ describe("createRepos.listBots", () => {
     );
   });
 
+  it("prioritizes running and waiting_takeover over newer queued runs", async () => {
+    const findMany = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          ...baseBot,
+          runs: [{ status: "queued" }, { status: "running" }],
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          ...baseBot,
+          thread: { ...baseBot.thread, runs: [{ id: "run-failed", status: "failed" }] },
+          runs: [{ status: "queued" }, { status: "waiting_takeover" }],
+        },
+      ]);
+    const repos = createRepos({ bot: { findMany } } as unknown as PrismaClient);
+
+    const running = await repos.listBots(actor);
+    expect(running[0]).toMatchObject({ status: "running" });
+
+    const takeover = await repos.listBots(actor);
+    expect(takeover[0]).toMatchObject({ status: "waiting_takeover", runErrorId: null });
+  });
+
   it("passes memoryScope through as null when unset", async () => {
     await expect(reposFor(null).listBots(actor)).resolves.toEqual([
       expect.objectContaining({ memoryScope: null }),
@@ -387,6 +412,29 @@ describe("createRepos.listSpaceBotsForSpaces", () => {
     expect(query.select).not.toHaveProperty("description");
     expect(query.select).not.toHaveProperty("instructions");
     expect(query.select).not.toHaveProperty("computer");
+  });
+
+  it("prioritizes running over newer queued runs in cross-space sidebars", async () => {
+    const findMany = vi.fn(async () => [
+      {
+        id: "bot-2",
+        spaceId: "ws-2",
+        name: "Support",
+        title: "",
+        color: "#123456",
+        notifyOnFinish: false,
+        pinned: false,
+        sectionId: null,
+        updatedAt: new Date("2026-08-20T00:00:00.000Z"),
+        parentBotId: null,
+        thread: { unread: false, messages: [], runs: [] },
+        runs: [{ status: "queued" }, { status: "running" }],
+      },
+    ]);
+    const repos = createRepos({ bot: { findMany } } as unknown as PrismaClient);
+
+    const bots = await repos.listSpaceBotsForSpaces(actor, ["ws-2"]);
+    expect(bots[0]).toMatchObject({ status: "running" });
   });
 });
 

@@ -59,6 +59,41 @@ describe("listSpaceGroupsForSpaces", () => {
     expect(query.select).not.toHaveProperty("archivedAt");
     expect(query.select).not.toHaveProperty("createdAt");
   });
+
+  it("prioritizes running over newer queued runs for group members", async () => {
+    const findMany = vi.fn(async () => [
+      {
+        id: "group-1",
+        spaceId: "workspace-2",
+        name: "Support crew",
+        pinned: false,
+        sectionId: null,
+        updatedAt: new Date("2026-08-20T00:00:00.000Z"),
+        thread: { unread: false, messages: [] },
+        members: [
+          { bot: { id: "bot-1", name: "Triage", color: "#111", runs: [] } },
+          {
+            bot: {
+              id: "bot-2",
+              name: "Responder",
+              color: "#222",
+              runs: [{ status: "queued" }, { status: "running" }],
+            },
+          },
+        ],
+      },
+    ]);
+    const repos = createGroupRepos({ chatGroup: { findMany } } as unknown as PrismaClient);
+    const actor = {
+      spaceId: "workspace-1",
+      userId: "user-1",
+      email: "user@example.test",
+      isDeploymentOwner: false,
+    };
+
+    const groups = await repos.listSpaceGroupsForSpaces(actor, ["workspace-2"]);
+    expect(groups[0]?.members[1]).toMatchObject({ status: "running" });
+  });
 });
 
 describe("archiveGroup", () => {
