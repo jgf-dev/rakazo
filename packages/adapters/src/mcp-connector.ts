@@ -29,6 +29,11 @@ import { McpSession } from "./mcp-transport.js";
 import { actorMayUsePrivateEndpoint } from "./private-endpoint.js";
 import type { RemoteTransportDependencies } from "./remote-mcp.js";
 
+const DEFAULT_TOOLS_CACHE_TTL_MS = 60_000;
+const DEFAULT_FAILURE_COOLDOWN_MS = 60_000;
+
+type ListedMcpTool = Awaited<ReturnType<McpSession["listTools"]>>["tools"][number];
+
 type SessionEntry = {
   session: McpSession;
   revision: number;
@@ -36,6 +41,16 @@ type SessionEntry = {
   digest?: string;
   ref?: string;
   recordId?: string;
+  toolsCache?: {
+    tools: ListedMcpTool[];
+    expiresAt: number;
+  };
+};
+type FailedDiscoveryEntry = {
+  revision: number;
+  secretId: string | null;
+  ref?: string;
+  expiresAt: number;
 };
 type PendingSession = {
   revision: number;
@@ -86,6 +101,8 @@ function reportAllowlistDrift(
 export class McpConnector implements ConnectorProvider {
   private readonly sessions = new Map<string, SessionEntry>();
   private readonly connecting = new Map<string, PendingSession>();
+  private readonly failedDiscovery = new Map<string, FailedDiscoveryEntry>();
+  private readonly lastSecretRef = new Map<string, string>();
   // Discovery runs more than once per run: once up front, then again on every lazy
   // catalog access. Each attempt needs its own executionId.
   private discoverySeq = 0;
@@ -100,6 +117,8 @@ export class McpConnector implements ConnectorProvider {
       /** Audit sink for failed discovery. Without it the log line stays the only trace. */
       events?: Pick<ThreadEvents, "append">;
       allowPrivateEndpoint?: boolean;
+      toolsCacheTtlMs?: number;
+      failureCooldownMs?: number;
     } = {},
     private readonly oauth?: McpOAuthBroker,
   ) {
@@ -109,6 +128,8 @@ export class McpConnector implements ConnectorProvider {
           if (entry.ref === ref) void this.evict(key).catch(() => undefined);
         for (const entry of this.connecting.values())
           if (entry.ref === ref) entry.invalidated = true;
+        for (const [key, entry] of this.failedDiscovery)
+          if (entry.ref === ref) this.failedDiscovery.delete(key);
       }) ?? (() => {});
   }
 
@@ -137,10 +158,16 @@ export class McpConnector implements ConnectorProvider {
   ): Promise<{ call: ConnectorCall; tool: ConnectorTool } | undefined> {
     // Wrappers have no resourceId; real tools always do.
     if (call.route?.resourceId || call.route?.toolName !== CATALOG_EXECUTE) return undefined;
-    return resolveCatalogCall(call, catalogEntries(await this.authorizedTools(context)));
+    return resolveCatalogCall(
+      call,
+      catalogEntries(await this.authorizedTools(context, { useFailureCooldown: true })),
+    );
   }
 
-  private async authorizedTools(context: AdapterContext): Promise<ConnectorTool[]> {
+  private async authorizedTools(
+    context: AdapterContext,
+    options?: { useFailureCooldown?: boolean },
+  ): Promise<ConnectorTool[]> {
     if (!context.botId) return [];
     const assignments = await this.prisma.botMcpServer.findMany({
       where: {
@@ -151,14 +178,48 @@ export class McpConnector implements ConnectorProvider {
       },
       include: { server: true },
     });
+    const ttlMs = this.options.toolsCacheTtlMs ?? DEFAULT_TOOLS_CACHE_TTL_MS;
+    const cooldownMs = this.options.failureCooldownMs ?? DEFAULT_FAILURE_COOLDOWN_MS;
     const groups = await Promise.all(
       assignments.map(async (assignment): Promise<ConnectorTool[]> => {
         const startedAt = Date.now();
+        const key = this.sessionKey(assignment.server, context);
+        const secretId = assignment.server.secretId ?? null;
+        const failed = this.failedDiscovery.get(key);
+        if (failed) {
+          if (
+            failed.revision !== assignment.server.revision ||
+            failed.secretId !== secretId ||
+            Date.now() >= failed.expiresAt
+          ) {
+            this.failedDiscovery.delete(key);
+          } else if (options?.useFailureCooldown) {
+            return [];
+          }
+        }
         try {
           const session = await this.sessionFor(assignment.server, context);
-          const listed = await session.listTools({ signal: context.signal });
-          reportAllowlistDrift(assignment, listed.tools, context);
-          return listed.tools
+          this.failedDiscovery.delete(key);
+          const entry = this.sessions.get(key);
+          const cached =
+            ttlMs > 0 &&
+            entry?.session === session &&
+            entry.toolsCache &&
+            Date.now() < entry.toolsCache.expiresAt
+              ? entry.toolsCache.tools
+              : undefined;
+          let listedTools: ListedMcpTool[];
+          if (cached) {
+            listedTools = cached;
+          } else {
+            const listed = await session.listTools({ signal: context.signal });
+            reportAllowlistDrift(assignment, listed.tools, context);
+            listedTools = listed.tools;
+            if (ttlMs > 0 && entry && this.sessions.get(key) === entry) {
+              entry.toolsCache = { tools: listedTools, expiresAt: Date.now() + ttlMs };
+            }
+          }
+          return listedTools
             .filter(
               (tool) =>
                 assignment.allowAllTools ||
@@ -184,9 +245,18 @@ export class McpConnector implements ConnectorProvider {
           );
           // Capture material before eviction so the audited reason stays redacted, the
           // same reason execute() captures it before callTool.
-          const key = this.sessionKey(assignment.server, context);
-          const material = this.sessions.get(key)?.material;
+          const existing = this.sessions.get(key);
+          const material = existing?.material;
+          const ref = existing?.ref ?? this.lastSecretRef.get(key);
           await this.evict(key);
+          if (!context.signal.aborted && cooldownMs > 0) {
+            this.failedDiscovery.set(key, {
+              revision: assignment.server.revision,
+              secretId,
+              ref,
+              expiresAt: Date.now() + cooldownMs,
+            });
+          }
           await this.recordDiscoveryFailure(
             assignment.server.slug,
             error,
@@ -248,7 +318,7 @@ export class McpConnector implements ConnectorProvider {
       try {
         yield* executeLazyCatalogControl(
           call,
-          catalogEntries(await this.authorizedTools(context)),
+          catalogEntries(await this.authorizedTools(context, { useFailureCooldown: true })),
           (resolved) => this.execute(resolved, context),
         );
       } catch (error) {
@@ -309,6 +379,8 @@ export class McpConnector implements ConnectorProvider {
     await Promise.all([...this.sessions.values()].map(({ session }) => session.close()));
     this.sessions.clear();
     this.connecting.clear();
+    this.failedDiscovery.clear();
+    this.lastSecretRef.clear();
   }
 
   private sessionKey(server: McpServer, context: AdapterContext): string {
@@ -361,6 +433,7 @@ export class McpConnector implements ConnectorProvider {
 
     let connected: SessionEntry | undefined;
     const promise = this.connectSession(server, context, (ref, recordId, digest) => {
+      this.lastSecretRef.set(sessionKey, ref);
       const entry = this.connecting.get(sessionKey);
       if (entry?.promise === promise) entry.ref = ref;
       const live = this.sessions.get(sessionKey);

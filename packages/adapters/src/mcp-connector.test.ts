@@ -50,6 +50,7 @@ function mcpFetch(
   state: {
     failNext: boolean;
     initializations: number;
+    listCalls?: number;
     headers?: Record<string, string>[];
     tools?: Array<{ name: string; description?: string; inputSchema: Record<string, unknown> }>;
     calls?: string[];
@@ -81,6 +82,7 @@ function mcpFetch(
       });
     }
     if (message.method === "tools/list") {
+      if (state.listCalls !== undefined) state.listCalls += 1;
       return Response.json({
         jsonrpc: "2.0",
         id: message.id,
@@ -1078,6 +1080,280 @@ describe("MCP connector session cache", () => {
     expect(state.initializations).toBe(3);
 
     await connector.close();
+  });
+
+  it("reuses cached tool listings across repeated discovery and lazy catalog operations until TTL or revision change", async () => {
+    vi.useFakeTimers();
+    const state = {
+      failNext: false,
+      initializations: 0,
+      listCalls: 0,
+      calls: [] as string[],
+      tools: Array.from({ length: 30 }, (_, index) => ({
+        name: `tool_${String(index).padStart(2, "0")}`,
+        description: index === 29 ? "Find the final report" : `Utility ${index}`,
+        inputSchema: {
+          type: "object",
+          properties: { value: { type: "string" } },
+          required: ["value"],
+          additionalProperties: false,
+        },
+      })),
+    };
+    const assignment = {
+      ...ASSIGNMENT,
+      allowedTools: [] as string[],
+      server: { ...SERVER, revision: 1 },
+    };
+    vi.stubGlobal("fetch", mcpFetch(state));
+    const prisma = {
+      botMcpServer: {
+        findMany: vi.fn(async () => [assignment]),
+        findFirst: vi.fn(async () => assignment),
+      },
+    };
+    const connector = new McpConnector(prisma as never, {} as never, {
+      network: TEST_NETWORK,
+    });
+    const context = {
+      spaceId: "w1",
+      userId: "u1",
+      botId: "bot-1",
+      signal: new AbortController().signal,
+    } as never;
+    const collect = async (call: Parameters<McpConnector["execute"]>[0]) => {
+      const events: unknown[] = [];
+      for await (const event of connector.execute(call as never, context)) events.push(event);
+      return events;
+    };
+
+    try {
+      const [search, load, execute] = await connector.discoverTools(context);
+      expect(state.listCalls).toBe(1);
+
+      const searched = await collect({
+        tool: search!.name,
+        args: { query: "final report", limit: 2 },
+        executionId: "search-1",
+        route: search!.route,
+      });
+      expect(searched).toMatchObject([{ type: "result" }]);
+      expect(state.listCalls).toBe(1);
+
+      const loaded = await collect({
+        tool: load!.name,
+        args: { id: "server-1:tool_29" },
+        executionId: "load-1",
+        route: load!.route,
+      });
+      expect(loaded).toMatchObject([{ type: "result" }]);
+      expect(state.listCalls).toBe(1);
+
+      const resolved = await connector.resolveCall(
+        {
+          tool: execute!.name,
+          args: { id: "server-1:tool_29", arguments: { value: "ok" } },
+          executionId: "resolve-1",
+          route: execute!.route,
+        },
+        context,
+      );
+      expect(resolved).toMatchObject({ tool: { name: "mcp__demo__tool_29" } });
+      expect(state.listCalls).toBe(1);
+
+      await connector.discoverTools(context);
+      expect(state.listCalls).toBe(1);
+
+      // Per-bot allowlist changes still take effect immediately on cached tool lists.
+      assignment.allowAllTools = false;
+      assignment.allowedTools = ["tool_01"];
+      await expect(
+        connector.resolveCall(
+          {
+            tool: execute!.name,
+            args: { id: "server-1:tool_29", arguments: { value: "ok" } },
+            executionId: "resolve-denied",
+            route: execute!.route,
+          },
+          context,
+        ),
+      ).rejects.toThrow("unknown or not authorized");
+      expect(state.listCalls).toBe(1);
+
+      // Server revision bump invalidates session and cached tool listing immediately.
+      assignment.allowAllTools = true;
+      assignment.allowedTools = [];
+      assignment.server = { ...SERVER, revision: 2 };
+      await connector.discoverTools(context);
+      expect(state.initializations).toBe(2);
+      expect(state.listCalls).toBe(2);
+
+      // TTL expiration refreshes tools/list on the existing session without reinitializing.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await connector.discoverTools(context);
+      expect(state.initializations).toBe(2);
+      expect(state.listCalls).toBe(3);
+    } finally {
+      await connector.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("skips recently failed servers during lazy catalog search, load, and resolveCall until cooldown expires or revision/secret changes", async () => {
+    vi.useFakeTimers();
+    const healthyServer = {
+      ...SERVER,
+      id: "server-1",
+      slug: "healthy",
+      endpoint: "https://healthy.example.test/mcp",
+      revision: 1,
+    };
+    const brokenServer = {
+      ...SERVER,
+      id: "server-2",
+      slug: "broken",
+      endpoint: "https://broken.example.test/mcp",
+      secretId: "secret-2",
+      revision: 1,
+    };
+    const healthyAssignment = {
+      ...ASSIGNMENT,
+      serverId: healthyServer.id,
+      server: healthyServer,
+    };
+    const brokenAssignment = {
+      ...ASSIGNMENT,
+      serverId: brokenServer.id,
+      server: brokenServer,
+    };
+    const healthyState = {
+      failNext: false,
+      initializations: 0,
+      tools: Array.from({ length: 25 }, (_, index) => ({
+        name: `healthy_tool_${String(index).padStart(2, "0")}`,
+        description: `Healthy tool ${index}`,
+        inputSchema: {
+          type: "object",
+          properties: { value: { type: "string" } },
+          required: ["value"],
+        },
+      })),
+    };
+    const brokenState = {
+      failNext: true,
+      initializations: 0,
+      tools: [
+        {
+          name: "broken_recovered_tool",
+          description: "Recovered broken server tool",
+          inputSchema: { type: "object" },
+        },
+      ],
+    };
+    const healthyFetch = mcpFetch(healthyState, healthyServer.endpoint);
+    const brokenFetch = mcpFetch(brokenState, brokenServer.endpoint);
+    let brokenAttempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = logicalHref(input, init);
+        if (url === brokenServer.endpoint) {
+          brokenAttempts += 1;
+          return brokenFetch(input, init);
+        }
+        return healthyFetch(input, init);
+      }),
+    );
+    const append = vi.fn().mockResolvedValue(undefined);
+    const prisma = {
+      botMcpServer: {
+        findMany: vi.fn(async () => [healthyAssignment, brokenAssignment]),
+        findFirst: vi.fn(async () => healthyAssignment),
+      },
+      secret: {
+        findFirst: vi.fn(async () => ({ id: "secret-2", ciphertext: "cipher-2" })),
+      },
+      run: { findUnique: vi.fn().mockResolvedValue({ threadId: "thread-1" }) },
+    };
+    const secrets = {
+      load: vi.fn(async () => JSON.stringify({ headers: { Authorization: "Bearer broken" } })),
+    };
+    const connector = new McpConnector(prisma as never, secrets as never, {
+      network: TEST_NETWORK,
+      events: { append },
+    });
+    const context = {
+      spaceId: "w1",
+      userId: "u1",
+      botId: "bot-1",
+      runId: "run-1",
+      signal: new AbortController().signal,
+    } as never;
+    const collect = async (call: Parameters<McpConnector["execute"]>[0]) => {
+      const events: unknown[] = [];
+      for await (const event of connector.execute(call as never, context)) events.push(event);
+      return events;
+    };
+
+    try {
+      const [search, load, execute] = await connector.discoverTools(context);
+      expect(brokenAttempts).toBe(1);
+      expect(append).toHaveBeenCalledTimes(1);
+
+      const searched = await collect({
+        tool: search!.name,
+        args: { query: "healthy_tool_01", limit: 2 },
+        executionId: "search-1",
+        route: search!.route,
+      });
+      expect(searched).toMatchObject([{ type: "result" }]);
+      expect(brokenAttempts).toBe(1);
+      expect(append).toHaveBeenCalledTimes(1);
+
+      const loaded = await collect({
+        tool: load!.name,
+        args: { id: "server-1:healthy_tool_01" },
+        executionId: "load-1",
+        route: load!.route,
+      });
+      expect(loaded).toMatchObject([{ type: "result" }]);
+      expect(brokenAttempts).toBe(1);
+      expect(append).toHaveBeenCalledTimes(1);
+
+      const resolved = await connector.resolveCall(
+        {
+          tool: execute!.name,
+          args: { id: "server-1:healthy_tool_01", arguments: { value: "ok" } },
+          executionId: "resolve-1",
+          route: execute!.route,
+        },
+        context,
+      );
+      expect(resolved).toMatchObject({ tool: { name: "mcp__healthy__healthy_tool_01" } });
+      expect(brokenAttempts).toBe(1);
+      expect(append).toHaveBeenCalledTimes(1);
+
+      // Explicit discoverTools still re-probes failed servers fresh.
+      await connector.discoverTools(context);
+      expect(brokenAttempts).toBe(2);
+      expect(append).toHaveBeenCalledTimes(2);
+
+      // Revision bump invalidates the failure cooldown immediately even on lazy catalog search.
+      brokenState.failNext = false;
+      brokenAssignment.server = { ...brokenServer, revision: 2 };
+      const recovered = await collect({
+        tool: search!.name,
+        args: { query: "broken_recovered_tool", limit: 2 },
+        executionId: "search-recovered",
+        route: search!.route,
+      });
+      expect(brokenState.initializations).toBe(1);
+      expect(brokenAttempts).toBeGreaterThan(2);
+      expect(JSON.stringify(recovered)).toContain("broken_recovered_tool");
+    } finally {
+      await connector.close();
+      vi.useRealTimers();
+    }
   });
 });
 
