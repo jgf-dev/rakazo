@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { builtinAgentTools } from "./builtin-tools.js";
 import {
   desktopProtectionGuardMessage,
   isProtectedComputerLifecycleCommand,
@@ -115,6 +116,15 @@ describe("computer lifecycle command guard", () => {
     expect(desktopProtectionGuardMessage("unresolved variable $f")).toBe(
       "This command was not run: desktop-protection guard: unresolved variable $f. Shell access is still available. Do not stop or restart browser or desktop processes.",
     );
+  });
+
+  it("documents desktop-protection syntax constraints and write_file script guidance on the shell tool", () => {
+    const shell = builtinAgentTools.find((tool) => tool.name === "shell");
+    expect(shell).toBeDefined();
+    expect(shell?.description).toContain("desktop-protection guard");
+    expect(shell?.description).toContain("write_file");
+    expect(shell?.description).toContain("$(...)");
+    expect(shell?.description).toContain("non-interactive");
   });
 
   it("allows comments, literal assignments, activate scripts, and quoted heredoc data", () => {

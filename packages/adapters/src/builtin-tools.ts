@@ -299,7 +299,7 @@ export const builtinAgentTools: ConnectorTool[] = [
   {
     name: "shell",
     description:
-      "Run a command inside this bot's computer. cwd defaults to the bot's folder on a Team Computer and the workspace root on a Private Computer. Output can arrive while the command is still running; tell the user any one-time code or sign-in URL in that output.",
+      "Run a command inside this bot's computer. cwd defaults to the bot's folder on a Team Computer and the workspace root on a Private Computer. Output can arrive while the command is still running; tell the user any one-time code or sign-in URL in that output. On desktop computers, the desktop-protection guard rejects interpreter or unquoted heredocs (such as python <<'EOF' or <<EOF), here-strings (<<<), command substitutions ($(...) and backticks), subshells ((...)), eval, non-venv source, and unresolved $VAR expansions (including loops and $?): for multi-line scripts, loops, or variable logic, write a file with write_file and run it (for example python3 script.py or bash script.sh). Use non-interactive CLI flags so commands do not block until timeout.",
     inputSchema: {
       type: "object",
       properties: {
